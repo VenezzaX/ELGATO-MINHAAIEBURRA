@@ -1,6 +1,6 @@
 --[[
-	El Gato Hack — Minha IA é Burra (Full System Rewrite)
-	Alinhado 100% aos arquivos de Config / Shared / Remotes / UI do jogo.
+	El Gato — Minha IA é Burra (Live-Verified Full Rewrite)
+	Alinhado aos Configs, Shared, Remotes, PlayerGui e Workspace ao vivo.
 	Atalho UI: RightShift ou Insert (inicia totalmente oculta).
 ]]
 
@@ -84,6 +84,7 @@ do
 		AutoFecharPopups = true,
 		AutoFarm = true,
 		AutoLogica = true,
+		AutoDesbloquearLogica = true, -- Usa dica/combos faltantes para abrir generos travados (ex: Royale)
 		AutoModa = true,
 		AutoOrdens = true,
 		AutoLancar = true,
@@ -116,7 +117,7 @@ do
 		-- Aba Mundo (Cidade, Eventos, Jetpack, Seguranca)
 		AutoCidadePedidos = true,
 		AutoUsarIdeia = true,
-		AutoColetarMundo = false, -- TP para coletar baloes, autografos, entregas e drops
+		AutoColetarMundo = false, -- TP seguro para coletar baloes (ate Y=116), autografos, entregas e drops
 		AutoEventos = true, -- Toque em chefes, consertar apagao, pegar drops proximos
 		EventosPropina = false, -- Pagar propina em eventos pessoais
 		AutoJetpack = false,
@@ -150,7 +151,7 @@ do
 		OficinaTentado = false,
 	}
 
-	local St = nil -- ultimo table completo recebido via "Estado"
+	local St = nil
 	local StClock = 0
 	local TokenClock = 0
 	local Sorte = {
@@ -180,7 +181,6 @@ do
 			end
 			local ok, err = pcall(fn, ...)
 			if not ok then
-				-- evita crash silencioso de callback mantendo loop vivo
 				SetAcao("Erro evt: " .. tostring(err))
 			end
 		end)
@@ -197,6 +197,7 @@ do
 		return true
 	end
 
+	-- Todos os RemoteFunctions do jogo retornam (srvOk, srvData) na rede
 	local function InvokeSafe(remote, cmd, arg, cdKey, cd)
 		if not remote then
 			return false, "no_remote"
@@ -204,13 +205,16 @@ do
 		if cdKey and not CanRun(cdKey, cd or 0.35) then
 			return false, "cooldown"
 		end
-		local ok, res1, res2 = pcall(function()
+		local pcallOk, srvOk, srvData = pcall(function()
 			return remote:InvokeServer(cmd, arg)
 		end)
-		if not ok then
-			return false, res1
+		if not pcallOk then
+			return false, srvOk
 		end
-		return true, res1, res2
+		if type(srvOk) == "table" and srvData == nil then
+			return true, srvOk
+		end
+		return srvOk == true, srvData
 	end
 
 	local function Pedir(cmd, arg, cdKey, cd)
@@ -280,13 +284,12 @@ do
 	end
 
 	-- =========================================================================
-	-- Sincronizacao de Eventos do Jogo
+	-- Sincronizacao de Eventos + Bootstrap Live (Injecaao Mid-Game)
 	-- =========================================================================
 	local function AplicarEstado(dados)
 		if type(dados) ~= "table" then
 			return
 		end
-		-- Se trocou a besteira atual, reinicia timer de seguranca (evita "Rapido demais!")
 		if type(dados.besteira) == "table" then
 			local newKey = tostring(dados.besteira.tipo) .. "_" .. tostring(dados.besteira.serial or "")
 			if Exec.BesteiraSerial ~= newKey then
@@ -304,25 +307,35 @@ do
 		end
 	end
 
+	local function BootstrapEstado()
+		if St ~= nil then
+			return true
+		end
+		if type(getgc) == "function" then
+			local ok, list = pcall(getgc, true)
+			if ok and type(list) == "table" then
+				for _, v in ipairs(list) do
+					if type(v) == "table" and rawget(v, "dinheiro") ~= nil
+						and rawget(v, "fase") ~= nil and rawget(v, "estudio") ~= nil then
+						AplicarEstado(v)
+						SetAcao("Estado sincronizado ao vivo!")
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
+
 	ConnectSafe(Remotes.Evento and Remotes.Evento.OnClientEvent, function(tipo, payload)
 		if tipo == "Estado" and type(payload) == "table" then
 			AplicarEstado(payload)
 		elseif tipo == "Tick" and type(payload) == "table" then
 			if St then
-				if tonumber(payload.dinheiro) then
-					St.dinheiro = tonumber(payload.dinheiro)
-				end
-				if tonumber(payload.rendaPorSeg) then
-					St.rendaPorSeg = tonumber(payload.rendaPorSeg)
-				end
-				if tonumber(payload.paciencia) then
-					St.paciencia = tonumber(payload.paciencia)
-				end
-				if tonumber(payload.pacienciaMax) then
-					St.pacienciaMax = tonumber(payload.pacienciaMax)
-				end
-				if tonumber(payload.cafeRestante) then
-					St.cafeRestante = tonumber(payload.cafeRestante)
+				for _, k in ipairs({ "dinheiro", "rendaPorSeg", "paciencia", "pacienciaMax", "cafeRestante" }) do
+					if tonumber(payload[k]) then
+						St[k] = tonumber(payload[k])
+					end
 				end
 			end
 		elseif tipo == "Besteira" and type(payload) == "table" then
@@ -380,6 +393,10 @@ do
 			if St and type(St.premiodiario) == "table" then
 				St.premiodiario.pode = false
 			end
+		elseif tipo == "BarraMetaFeita" then
+			if St and type(St.barrameta) == "table" then
+				St.barrameta.pronto = false
+			end
 		end
 	end)
 
@@ -408,9 +425,8 @@ do
 				if not Exec.Rodando or not Cfg.AutoCliquesRevelacao or not Exec.CliquesAtivos[id] then
 					break
 				end
-				local ok, res1, res2 = InvokeSafe(Remotes.SortePedir, "Toque", { id = id })
-				local resp = type(res1) == "table" and res1 or (type(res2) == "table" and res2 or nil)
-				if not ok or (resp and (resp.fim or resp.fechada or resp.subiu == false)) then
+				local ok, resp = InvokeSafe(Remotes.SortePedir, "Toque", { id = id })
+				if not ok or (type(resp) == "table" and (resp.fim or resp.fechada or resp.subiu == false)) then
 					break
 				end
 				task.wait(intervalo)
@@ -485,17 +501,21 @@ do
 		return GetHRP() ~= nil
 	end
 
-	local function ComPosicaoTemporaria(targetPos, fn)
+	local function ComPosicaoTemporaria(targetPos, fn, holdSec)
 		local hrp = GetHRP()
 		if not hrp or typeof(targetPos) ~= "Vector3" then
 			return false
 		end
 		local origCFrame = hrp.CFrame
-		local destCFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0))
-		hrp.CFrame = destCFrame
-		task.wait(0.08)
+		local origAnchored = hrp.Anchored
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 2.5, 0))
+		hrp.Anchored = true
+		task.wait(holdSec or 0.14)
 		local ok = pcall(fn)
 		if hrp and hrp.Parent then
+			hrp.Anchored = origAnchored
+			hrp.AssemblyLinearVelocity = Vector3.zero
 			hrp.CFrame = origCFrame
 		end
 		return ok
@@ -519,14 +539,13 @@ do
 		local perfT = (info and tonumber(info.perfeito)) or 2.8
 		local passos = (info and tonumber(info.total)) or 3
 
-		-- Tempo dentro da janela [minimo, perfeito] respeitando clock real do servidor
 		if perfT <= minT then
 			perfT = minT + 0.5
 		end
 		local alvoTempo = math.clamp(math.max(minT + 0.18, perfT * 0.72), minT + 0.12, math.max(minT + 0.14, perfT - 0.12))
 
 		Pedir("DesafioComecar", { id = req.id })
-		task.wait(alvoTempo + 0.05)
+		task.wait(alvoTempo + 0.06)
 
 		local ok, res = Pedir("DesafioResultado", {
 			id = req.id,
@@ -544,7 +563,7 @@ do
 	end
 
 	-- =========================================================================
-	-- Melhor Combo (Logica + Combos + Moda x2 + Pedido da Cidade)
+	-- Melhor Combo (Logica + Dica/Desbloqueio + Combos + Moda x2 + Cidade)
 	-- =========================================================================
 	local function ModaGeneroAtual()
 		if not Cfg.AutoModa or not Mods.Moda then
@@ -572,34 +591,28 @@ do
 			and type(logica) == "table" and logica.ligado == true
 		local poderOn = St and St.propina and St.propina.ligado == true
 
-		-- Lista de generos desbloqueados
 		local gens = {}
 		for _, g in ipairs(cfg.Generos or {}) do
 			if logicaOn then
 				if type(logica.generos) == "table" and logica.generos[g.id] and logica.generos[g.id].aberto then
 					table.insert(gens, g.id)
 				end
-			else
-				if g.chave ~= "logica" and (g.chave ~= "poder" or poderOn) then
-					table.insert(gens, g.id)
-				end
+			elseif g.chave ~= "logica" and (g.chave ~= "poder" or poderOn) then
+				table.insert(gens, g.id)
 			end
 		end
 		if #gens == 0 and cfg.Generos and cfg.Generos[1] then
 			table.insert(gens, cfg.Generos[1].id)
 		end
 
-		-- Lista de temas desbloqueados
 		local temas = {}
 		for _, t in ipairs(cfg.Temas or {}) do
 			if logicaOn then
 				if type(logica.cenarios) == "table" and logica.cenarios[t.id] and logica.cenarios[t.id].aberto then
 					table.insert(temas, t.id)
 				end
-			else
-				if t.chave ~= "logica" and (t.chave ~= "poder" or poderOn) then
-					table.insert(temas, t.id)
-				end
+			elseif t.chave ~= "logica" and (t.chave ~= "poder" or poderOn) then
+				table.insert(temas, t.id)
 			end
 		end
 		if #temas == 0 and cfg.Temas and cfg.Temas[1] then
@@ -609,6 +622,8 @@ do
 		local modaG = ModaGeneroAtual()
 		local aceito = (Cfg.AutoCidadePedidos and St and St.cidade and St.cidade.aceito and not St.cidade.aceito.pronto)
 			and St.cidade.aceito or nil
+		local caderno = (logicaOn and type(logica.caderno) == "table") and logica.caderno or {}
+		local dicaCombo = (logicaOn and type(logica.dica) == "string") and logica.dica or nil
 
 		local bestG, bestT, bestScore = gens[1], temas[1], -math.huge
 		local classicMap = { otimo = 3.0, bom = 2.0, normal = 1.2, ruim = 0.25 }
@@ -616,12 +631,13 @@ do
 
 		for _, g in ipairs(gens) do
 			for _, t in ipairs(temas) do
+				local key = g .. "_" .. t
 				local baseMult = 1.0
 				if logicaOn and cfg.CombosLogica and cfg.CombosLogica[g] then
 					local pts = tonumber(cfg.CombosLogica[g][t]) or 0
 					baseMult = logicaMap[pts] or 1.2
 				elseif cfg.Combos then
-					local c = cfg.Combos[g .. "_" .. t] or cfg.Combos[t .. "_" .. g]
+					local c = cfg.Combos[key] or cfg.Combos[t .. "_" .. g]
 					if type(c) == "number" then
 						baseMult = (c >= 2 and 3.0) or (c >= 1 and 2.0) or (c <= 0.5 and 0.3) or 1.2
 					elseif type(c) == "string" then
@@ -631,7 +647,7 @@ do
 
 				local score = baseMult * ((modaG == g) and 2.0 or 1.0)
 
-				-- Penalidade de repeticao (a menos que pedido da cidade exija)
+				-- Prioridade maxima para pedido da Cidade ativo
 				local matchesCity = false
 				if aceito then
 					local gMatch = (aceito.g == nil or aceito.g == g)
@@ -645,7 +661,17 @@ do
 					end
 				end
 
-				if not matchesCity and Exec.UltimoCombo == (g .. "_" .. t) and (#gens * #temas > 1) then
+				-- Bonus opcional para descobrir dicas / preencher fichas e desbloquear generos (ex: Royale)
+				if Cfg.AutoDesbloquearLogica and logicaOn and not matchesCity then
+					if dicaCombo == key then
+						score = score + 2.5
+					elseif caderno[key] == nil and baseMult >= 2.0 then
+						score = score + 0.6
+					end
+				end
+
+				local last = (logicaOn and logica.ultimoCombo) or Exec.UltimoCombo
+				if not matchesCity and last == key and (#gens * #temas > 1) then
 					score = score * 0.78
 				end
 
@@ -663,50 +689,50 @@ do
 	-- =========================================================================
 	-- Engine 1: Sessao, UI Popups, Cafe, Propina, Surto, Minigames & Producao
 	-- =========================================================================
+	local function ClickOrHideModal(frame)
+		if not (frame and frame:IsA("GuiObject") and frame.Visible) then
+			return
+		end
+		local okBtn = frame:FindFirstChild("Ok", true) or frame:FindFirstChild("Continuar", true)
+		if okBtn and okBtn:IsA("GuiButton") and type(firesignal) == "function" then
+			pcall(firesignal, okBtn.Activated)
+		else
+			frame.Visible = false
+		end
+	end
+
 	local function FecharPopupsBloqueantes()
 		if not Cfg.AutoFecharPopups or not PlayerGui then
 			return
 		end
-		local jogo = PlayerGui:FindFirstChild("Jogo")
-		if not jogo then
-			return
-		end
-		-- Se tela de titulo estiver aberta e AutoIntro ligado, chama Pronto
-		local titulo = jogo:FindFirstChild("Titulo")
-		if Cfg.AutoIntro and titulo and titulo.Visible == true and CanRun("pronto_btn", 1.5) then
-			local ok, res = Pedir("Pronto")
-			if ok and type(res) == "table" and (res.dinheiro ~= nil or res.fase ~= nil) then
-				AplicarEstado(res)
-			end
-			titulo.Visible = false
-		end
-		-- Fecha paineis modais que marcam "ocupado" ou ocultam visao se visiveis
-		for _, panelName in ipairs({ "Offline", "Resultado", "Diario", "EstudioAviso" }) do
-			local f = jogo:FindFirstChild(panelName)
-			if f and f:IsA("GuiObject") and f.Visible then
-				-- Nota: apenas fecha overlays locais nao destrutivos quando AutoFarm estiver ativo
-				if panelName == "Resultado" or panelName == "Offline" then
-					local okBtn = f:FindFirstChild("Ok", true) or f:FindFirstChild("Continuar", true)
-					if okBtn and okBtn:IsA("GuiButton") then
-						pcall(function()
-							if type(firesignal) == "function" then
-								firesignal(okBtn.Activated)
-							else
-								f.Visible = false
-							end
-						end)
-					else
-						f.Visible = false
-					end
+		-- 1) Tela inicial Titulo (fica direto no PlayerGui!)
+		local titulo = PlayerGui:FindFirstChild("Titulo")
+		if Cfg.AutoIntro and titulo and titulo:IsA("ScreenGui") and titulo.Enabled ~= false and CanRun("pronto_btn", 1.5) then
+			local jogarBtn = titulo:FindFirstChild("Jogar", true)
+			if jogarBtn and jogarBtn:IsA("GuiButton") and type(firesignal) == "function" then
+				pcall(firesignal, jogarBtn.Activated)
+			else
+				local ok, res = Pedir("Pronto")
+				if ok and type(res) == "table" and (res.dinheiro ~= nil or res.fase ~= nil) then
+					AplicarEstado(res)
 				end
+			end
+		end
+
+		-- 2) Modais dentro de PlayerGui.MinhaIAeBurraUI.Raiz
+		local mainGui = PlayerGui:FindFirstChild("MinhaIAeBurraUI")
+		local raiz = mainGui and mainGui:FindFirstChild("Raiz")
+		if raiz then
+			for _, panelName in ipairs({ "Resultado", "Offline", "BateriaDormindo", "AvisoCraude" }) do
+				ClickOrHideModal(raiz:FindFirstChild(panelName))
 			end
 		end
 	end
 
 	local function PassoBateria()
-		local c, m = CargasPrevistas()
+		local c, _ = CargasPrevistas()
 		if not c or c > 0 then
-			return true -- tem bateria ou modo sem bateria
+			return true
 		end
 		local tk = St and St.tokens
 		if type(tk) ~= "table" then
@@ -725,7 +751,7 @@ do
 				if CanRun("tk_energ", 1.5) then
 					local ok = Pedir("TokensEnergetico", { preco = preco })
 					if ok then
-						SetAcao("Energetico tomado")
+						SetAcao("Energetico tomado!")
 						return true
 					end
 				end
@@ -734,7 +760,7 @@ do
 
 		-- 2) Recarga usando Tokens
 		if Cfg.AutoBateriaTokens then
-			local custoTk = (Mods.ConfigTokens and Mods.ConfigTokens.Precos and tonumber(Mods.ConfigTokens.Precos.RecargaBateria)) or 15
+			local custoTk = tonumber(tk.custo) or (Mods.ConfigTokens and Mods.ConfigTokens.Precos and tonumber(Mods.ConfigTokens.Precos.RecargaBateria)) or 15
 			local liberaRec = math.max(0, (tonumber(tk.recargaLiberaEm) or 0) - elapsed)
 			if (tonumber(tk.saldo) or 0) >= custoTk and liberaRec <= 0 then
 				if CanRun("tk_rec", 2.0) then
@@ -768,11 +794,11 @@ do
 			return
 		end
 
-		local preco = tonumber(St.precoCafe) or 0
+		local preco = tonumber(St.precoCafe) or (St.estudio and tonumber(St.estudio.precoCafe)) or 0
 		if DinheiroAtual() >= preco and CanRun("cafe", 1.8) then
 			local ok = Pedir("Cafe")
 			if ok then
-				SetAcao("Cafe servido (humor/paciencia)")
+				SetAcao("Cafe servido!")
 			end
 		end
 	end
@@ -799,9 +825,7 @@ do
 
 			if escolha == "pagar" then
 				local ok = Pedir("PropinaEscolher", { escolha = "pagar" })
-				if not ok and CanRun("prop_arr_fb", 1) then
-					escolha = "arriscar"
-				else
+				if ok then
 					if pr then pr.besteira = nil end
 					Ev.PoderBesteira = nil
 					Exec.PropinaResolvendo = false
@@ -836,10 +860,10 @@ do
 		end
 
 		local cfgB = Mods.Config and Mods.Config.Besteiras and Mods.Config.Besteiras[tipo]
-		local minWait = (cfgB and tonumber(cfgB.minimo)) or 0.35
+		local minWait = tonumber(b.minimo) or (cfgB and tonumber(cfgB.minimo)) or 0.35
 		local decorrido = os.clock() - (Exec.BesteiraIniClock or 0)
 		if decorrido < (minWait + 0.22) then
-			return true -- aguardando timer minimo seguro (evita "Rapido demais!")
+			return true
 		end
 
 		if not CanRun("besteira_" .. tostring(tipo), 0.7) then
@@ -859,11 +883,11 @@ do
 			payload = { acao = "fechou" }
 		end
 
-		local ok, res1, res2 = Pedir("ResolverBesteira", payload)
-		if ok and res1 ~= false then
+		local ok, res = Pedir("ResolverBesteira", payload)
+		if ok then
 			St.besteira = nil
 			SetAcao("Besteira limpa: " .. tostring(tipo))
-		elseif tostring(res2) == "Rápido demais!" then
+		elseif tostring(res) == "Rápido demais!" then
 			Exec.BesteiraIniClock = os.clock() - minWait * 0.5
 		end
 		return true
@@ -874,7 +898,6 @@ do
 			return
 		end
 
-		-- Prioridade 1: Surto
 		if St.surto == true then
 			if Cfg.AutoSurto and CanRun("surto", 0.9) then
 				local modo = (Cfg.SurtoModo == "xingar") and "xingar" or "desculpa"
@@ -884,7 +907,6 @@ do
 			return
 		end
 
-		-- Prioridade 2: Desafios & Propina & Besteiras
 		if Cfg.AutoDesafios and Ev.DesafioPendente and not Exec.DesafioAtivoId then
 			task.spawn(ResolverDesafio, Ev.DesafioPendente)
 			return
@@ -896,23 +918,22 @@ do
 			return
 		end
 
-		-- Usar Ideia da Cidade no projeto aberto quando apropriado
 		if Cfg.AutoUsarIdeia and St.projeto and St.cidade and St.cidade.podeIdeia == true
 			and type(St.cidade.ideias) == "table" and #St.cidade.ideias > 0 then
 			if CanRun("usar_ideia", 1.5) then
-				Pedir("CidadeUsarIdeia", {})
-				SetAcao("Ideia aplicada no projeto!")
+				local ok = Pedir("CidadeUsarIdeia", {})
+				if ok then
+					SetAcao("Ideia aplicada no projeto!")
+				end
 			end
 		end
 
-		-- Cafe proativo se humor caiu
 		PassoCafe()
 
 		if not Cfg.AutoFarm then
 			return
 		end
 
-		-- Intro / Tutorial inicial
 		if St.etapa == "intro" then
 			if Cfg.AutoIntro and CanRun("dialogo_visto", 2.0) then
 				Pedir("DialogoVisto", { missao = "pular" })
@@ -920,17 +941,17 @@ do
 			return
 		end
 
-		-- Fase: LIVRE -> Iniciar Novo Projeto
+		-- Fase LIVRE -> Criar novo projeto
 		if St.fase == "livre" and not St.projeto then
 			if not PassoBateria() then
-				SetAcao("Aguardando bateria...")
+				SetAcao("Sem bateria (aguardando recarga)...")
 				return
 			end
 			if CanRun("novo_proj", 0.55) then
 				local g, t, modaG = MelhorCombo()
 				Exec.UltimoCombo = g .. "_" .. t
-				local ok, res = Pedir("NovoProjeto", { genero = g, tema = t })
-				if ok and res ~= false then
+				local ok = Pedir("NovoProjeto", { genero = g, tema = t })
+				if ok then
 					local tag = (modaG == g) and " [MODA x2]" or ""
 					SetAcao(string.format("Projeto: %s + %s%s", tostring(g), tostring(t), tag))
 				end
@@ -938,7 +959,7 @@ do
 			return
 		end
 
-		-- Fase: ORDENS -> Escolher melhor ordem (Logica "certa" ou Ordem sequencial)
+		-- Fase ORDENS -> Poder/Logica (100% "certa") ou Classico (#ordens + 1)
 		if St.fase == "ordens" and Cfg.AutoOrdens then
 			if not CanRun("dar_ordem", 0.28) then
 				return
@@ -950,39 +971,67 @@ do
 				and type(pr.decisao.opcoes) == "table" and #pr.decisao.opcoes > 0 then
 				local projG = St.projeto and St.projeto.genero
 				local cp = Mods.ConfigPoder
-				-- 1) Resposta garantida pelo ConfigPoder.respostaCerta (Logica)
-				if cp and type(cp.respostaCerta) == "function" and projG then
+				local opOkId = nil
+
+				if cp and type(cp.encaixe) == "function" and projG then
 					for _, op in ipairs(pr.decisao.opcoes) do
-						local okC, certa = pcall(cp.respostaCerta, projG, op.pergunta)
+						local perg = op.pergunta or pr.decisao.pergunta or pr.decisao.chave or pr.decisao.id
+						local okE, tier = pcall(cp.encaixe, projG, perg, op.resposta)
+						if okE and tier == "certa" then
+							escolhaId = op.id
+							break
+						elseif okE and tier == "ok" and not opOkId then
+							opOkId = op.id
+						end
+					end
+				elseif cp and type(cp.respostaCerta) == "function" and projG then
+					for _, op in ipairs(pr.decisao.opcoes) do
+						local perg = op.pergunta or pr.decisao.pergunta or pr.decisao.chave or pr.decisao.id
+						local okC, certa = pcall(cp.respostaCerta, projG, perg)
 						if okC and certa and op.resposta == certa then
 							escolhaId = op.id
 							break
 						end
 					end
 				end
-				-- 2) Fallback: palpite da UI ou primeira opcao
-				if not escolhaId then
-					escolhaId = (pr.decisao.palpite and pr.decisao.palpite) or pr.decisao.opcoes[1].id
-				end
+
+				escolhaId = escolhaId or opOkId or pr.decisao.palpite or pr.decisao.opcoes[1].id
 			elseif Mods.Config and Mods.Config.Ordens then
-				-- Modo Classico: pega ordem exata pelo indice ("mapa", "personagem", "som", "bugs")
-				local idx = tonumber(St.ordemAtual) or 1
-				local ord = Mods.Config.Ordens[idx] or Mods.Config.Ordens[1]
-				escolhaId = ord and ord.id
+				-- Usa quantidade real de ordens ja feitas em St.projeto.ordens
+				local feitas = (St.projeto and type(St.projeto.ordens) == "table") and St.projeto.ordens or {}
+				local feitasSet = {}
+				for _, oid in ipairs(feitas) do
+					feitasSet[oid] = true
+				end
+				for _, ord in ipairs(Mods.Config.Ordens) do
+					if not feitasSet[ord.id] then
+						escolhaId = ord.id
+						break
+					end
+				end
+				if not escolhaId then
+					local nextIdx = #feitas + 1
+					local ord = Mods.Config.Ordens[nextIdx] or Mods.Config.Ordens[1]
+					escolhaId = ord and ord.id
+				end
 			end
 
 			if escolhaId then
-				Pedir("DarOrdem", escolhaId)
-				SetAcao("Ordem enviada: " .. tostring(escolhaId))
+				local ok = Pedir("DarOrdem", escolhaId)
+				if ok then
+					SetAcao("Ordem enviada: " .. tostring(escolhaId))
+				end
 			end
 			return
 		end
 
-		-- Fase: PRONTO -> Lancar
+		-- Fase PRONTO -> Lancar
 		if St.fase == "pronto" and Cfg.AutoLancar then
 			if CanRun("lancar", 0.45) then
-				Pedir("Lancar")
-				SetAcao("Jogo lancado!")
+				local ok = Pedir("Lancar")
+				if ok then
+					SetAcao("Jogo lancado!")
+				end
 			end
 		end
 	end
@@ -990,7 +1039,6 @@ do
 	-- =========================================================================
 	-- Engine 2: ROI & Progressao (Garagem, UpdPedir, Setup, Equipe, Fases, etc.)
 	-- =========================================================================
-	-- Replicacao do calculo de payback de ConfigUpd + Resultado
 	local function PaybackMelhorJogo()
 		local ren = St and St.renda
 		local jogos = ren and ren.jogos
@@ -1034,7 +1082,6 @@ do
 		return melhor
 	end
 
-	-- Replicacao de Estudio.proximaFase()
 	local function InfoProximaFase()
 		local est = St and St.estudio
 		local ce = Mods.ConfigEstudio
@@ -1057,7 +1104,7 @@ do
 		return {
 			idx = proxIdx,
 			nome = info.nome or ("Fase " .. proxIdx),
-			preco = tonumber(info.preco) or 0,
+			preco = tonumber(p.preco) or tonumber(info.preco) or 0,
 			fasOk = (tonumber(St.fas) or 0) >= fasReq,
 			garagemOk = garagemOk,
 			chefaoOk = chefaoOk,
@@ -1070,38 +1117,41 @@ do
 		end
 		local dinheiro = DinheiroAtual()
 
-		-- 1) Comprar Garagem (Desbloqueia estudio / mundo)
 		if Cfg.AutoGaragem and St.etapa == "juntar_garagem" then
 			local custoG = (Mods.Config and Mods.Config.Capitulo and tonumber(Mods.Config.Capitulo.CustoGaragem)) or 500
 			if dinheiro >= custoG and CanRun("garagem", 2.0) then
-				Pedir("ComprarGaragem")
-				SetAcao("Garagem alugada!")
-				return
+				local ok = Pedir("ComprarGaragem")
+				if ok then
+					SetAcao("Garagem alugada!")
+					return
+				end
 			end
 		end
 
-		-- 2) Premio Diario & Fabrica Abrir (nao gastam dinheiro)
 		if Cfg.AutoDiario and type(St.premiodiario) == "table"
 			and St.premiodiario.liberado == true and St.premiodiario.pode == true then
 			if CanRun("diario", 3.0) then
-				Pedir("DiarioPegar")
-				SetAcao("Premio diario coletado!")
+				local ok = Pedir("DiarioPegar")
+				if ok then
+					SetAcao("Premio diario coletado!")
+				end
 			end
 		end
 
 		if Cfg.AutoFabricaAbrir and type(St.fabrica) == "table" and (tonumber(St.fabrica.estoque) or 0) > 0 then
 			if CanRun("fab_abrir", 1.2) then
-				Pedir("FabricaAbrir")
-				SetAcao("Caixa da fabrica aberta!")
+				local ok = Pedir("FabricaAbrir")
+				if ok then
+					SetAcao("Caixa da fabrica aberta!")
+				end
 			end
 		end
 
-		-- Reserva de seguranca antes da garagem
 		if ReservandoGaragem() then
 			return
 		end
 
-		-- 3) Atualizacao de Jogos cansados (UpdPedir) por ROI
+		-- Atualizacao de Jogos (UpdPedir) por ROI
 		if Cfg.AutoUpd and Remotes.UpdPedir and CanRun("upd_jogo", 2.0) then
 			local alvo = PaybackMelhorJogo()
 			if alvo then
@@ -1113,39 +1163,51 @@ do
 			end
 		end
 
-		-- 4) Dedo Turbo (SortePedir)
-		if Cfg.AutoDedo and Remotes.SortePedir then
-			if os.clock() >= Sorte.ProxSync then
-				Sorte.ProxSync = os.clock() + 4
-				local ok, res = InvokeSafe(Remotes.SortePedir, "Estado")
-				if ok and type(res) == "table" then
-					Sorte.Estado = res
-				end
+		-- Dedo Turbo (SortePedir - respeita BotaoHype ativo e evita spam se "Pedido invalido")
+		if Cfg.AutoDedo and Remotes.SortePedir and os.clock() >= (Exec.DedoInvalidoAte or 0) then
+			local cs = Mods.ConfigSorte
+			local hypeOn = true
+			if cs and type(cs.ativo) == "function" then
+				local okA, ativo = pcall(cs.ativo, "BotaoHype")
+				hypeOn = (okA and ativo == true)
 			end
-			local custoDedo = Sorte.Estado and tonumber(Sorte.Estado.custoDedo)
-			if custoDedo and dinheiro >= custoDedo and CanRun("dedo_buy", 1.5) then
-				local ok, res = InvokeSafe(Remotes.SortePedir, "ComprarDedo")
-				if ok and type(res) == "table" then
-					Sorte.Estado = res
-					SetAcao("Dedo Turbo melhorado!")
-					return
+			if hypeOn then
+				if os.clock() >= Sorte.ProxSync then
+					Sorte.ProxSync = os.clock() + 4
+					local ok, res = InvokeSafe(Remotes.SortePedir, "Estado")
+					if ok and type(res) == "table" then
+						Sorte.Estado = res
+					end
+				end
+				local custoDedo = Sorte.Estado and tonumber(Sorte.Estado.custoDedo)
+				if custoDedo and dinheiro >= custoDedo and CanRun("dedo_buy", 1.5) then
+					local ok, res = InvokeSafe(Remotes.SortePedir, "ComprarDedo")
+					if ok and type(res) == "table" then
+						Sorte.Estado = res
+						SetAcao("Dedo Turbo melhorado!")
+						return
+					elseif tostring(res) == "Pedido inválido" then
+						Exec.DedoInvalidoAte = os.clock() + 60
+					end
 				end
 			end
 		end
 
-		-- 5) Estudio Show (Rebirth - apenas se ativado pelo usuario)
+		-- Estudio Show (Rebirth - somente se ativado)
 		local est = St.estudio
 		if Cfg.AutoShow and type(est) == "table" and type(est.show) == "table" and est.show.aberto == true then
 			local ce = Mods.ConfigEstudio
 			local minF = (ce and ce.Show and tonumber(ce.Show.FaseMinima)) or 4
 			if (tonumber(est.fase) or 1) >= minF and CanRun("est_show", 4.0) then
-				Pedir("EstudioShow", { temporada = (tonumber(est.temporada) or 1) + 1 })
-				SetAcao("Estudio Show iniciado!")
-				return
+				local ok = Pedir("EstudioShow", { temporada = (tonumber(est.temporada) or 1) + 1 })
+				if ok then
+					SetAcao("Estudio Show iniciado!")
+					return
+				end
 			end
 		end
 
-		-- 6) Avancar Fase do Estudio (Prioritario quando elegivel e acessivel)
+		-- Avancar Fase do Estudio
 		local proxFase = Cfg.AutoFaseEstudio and InfoProximaFase() or nil
 		if proxFase and proxFase.garagemOk and proxFase.fasOk and proxFase.chefaoOk then
 			if dinheiro >= proxFase.preco and CanRun("est_fase", 2.0) then
@@ -1157,16 +1219,20 @@ do
 			end
 		end
 
-		-- 7) Escolher compra mais barata/eficiente entre Setup Upgrades e Equipe
+		-- Setup Upgrades (usa St.custos exato!) + Equipe
 		local candidatos = {}
 
 		if Cfg.AutoUpgrades and Mods.Config and type(Mods.Config.Upgrades) == "table" then
 			local ups = type(St.upgrades) == "table" and St.upgrades or {}
+			local custosSrv = type(St.custos) == "table" and St.custos or {}
 			for _, u in ipairs(Mods.Config.Upgrades) do
 				local lv = tonumber(ups[u.id]) or 0
-				local custo = math.floor((u.custoBase or 100) * ((u.custoMult or 1.5) ^ lv))
-				if custo > 0 and dinheiro >= custo then
-					table.insert(candidatos, { kind = "setup", id = u.id, nome = u.nome or u.id, custo = custo })
+				local maxLv = tonumber(u.maxNivel) or tonumber(u.max) or 999
+				if lv < maxLv then
+					local custo = tonumber(custosSrv[u.id]) or math.floor((u.custoBase or 100) * ((u.custoMult or 1.5) ^ lv))
+					if custo > 0 and dinheiro >= custo then
+						table.insert(candidatos, { kind = "setup", id = u.id, nome = u.nome or u.id, custo = custo })
+					end
 				end
 			end
 		end
@@ -1177,15 +1243,16 @@ do
 			local faseAtual = tonumber(est.fase) or 1
 			for _, m in ipairs(ce.Equipe) do
 				local lv = tonumber(eq[m.id]) or 0
-				local maxLv = tonumber(m.maxNivel) or 999
-				local liberado = faseAtual >= (tonumber(m.fase) or 1)
-				if liberado and lv < maxLv and type(ce.custo) == "function" then
+				local maxLv = (type(ce.maxNivel) == "function" and tonumber(ce.maxNivel(m))) or tonumber(m.maxNivel) or tonumber(ce.MaxNivel) or 999
+				if faseAtual >= (tonumber(m.fase) or 1) and lv < maxLv and type(ce.custo) == "function" then
 					local custo = tonumber(ce.custo(m, lv)) or math.huge
 					if custo > 0 and dinheiro >= custo then
 						local qtd = 1
-						local ok10, custo10 = pcall(ce.custo, m, lv, 10)
-						if ok10 and tonumber(custo10) and tonumber(custo10) <= (dinheiro * 0.25) and (lv + 10) <= maxLv then
-							qtd = 10
+						if type(ce.custoN) == "function" then
+							local ok10, custo10, realQtd = pcall(ce.custoN, m, lv, 10)
+							if ok10 and tonumber(custo10) and tonumber(realQtd) == 10 and tonumber(custo10) <= (dinheiro * 0.25) then
+								qtd = 10
+							end
 						end
 						table.insert(candidatos, { kind = "equipe", id = m.id, nome = m.nome or m.id, custo = custo, qtd = qtd })
 					end
@@ -1193,48 +1260,55 @@ do
 			end
 		end
 
-		if #candidatos > 0 then
-			table.sort(candidatos, function(a, b) return a.custo < b.custo end)
-			local melhor = candidatos[1]
-			-- Se estivermos quase alcancando a proxima fase (>40% do preco da fase) e ela esta desbloqueada, economiza
-			local pouparParaFase = proxFase and proxFase.garagemOk and proxFase.fasOk and proxFase.chefaoOk
-				and (melhor.custo > proxFase.preco * 0.4) and (dinheiro >= proxFase.preco * 0.4)
-			if not pouparParaFase and CanRun("buy_best", 0.65) then
-				if melhor.kind == "setup" then
-					Pedir("Upgrade", melhor.id)
-				else
-					Pedir("EstudioUpar", { id = melhor.id, qtd = melhor.qtd or 1 })
-				end
-				SetAcao(string.format("Up: %s ($%s)", melhor.nome, FmtNum(melhor.custo)))
-				return
-			end
-		end
-
-		-- 8) Fabrica Upar
-		if Cfg.AutoFabricaUpar and type(St.fabrica) == "table" and Mods.ConfigFabrica then
+		-- Compra unificada por menor custo / prioridade (Fabrica Lv.1 + Setup + Equipe + Fabrica + Decorar)
+		if Cfg.AutoFabricaUpar and type(St.fabrica) == "table" and St.fabrica.ligado == true then
 			local nvAtual = tonumber(St.fabrica.nivel) or 0
-			local proxNv = Mods.ConfigFabrica.Niveis and Mods.ConfigFabrica.Niveis[nvAtual + 1]
-			if proxNv and tonumber(proxNv.preco) and dinheiro >= tonumber(proxNv.preco) then
-				if CanRun("fab_up", 3.0) then
-					Pedir("FabricaComprar")
-					SetAcao("Fabrica nivel " .. (nvAtual + 1))
-					return
+			local maxF = tonumber(St.fabrica.niveis) or (Mods.ConfigFabrica and Mods.ConfigFabrica.Niveis and #Mods.ConfigFabrica.Niveis) or 5
+			if nvAtual < maxF then
+				local precoFab = tonumber(St.fabrica.precoProximo)
+				if not precoFab and Mods.ConfigFabrica and Mods.ConfigFabrica.Niveis then
+					local proxNv = Mods.ConfigFabrica.Niveis[nvAtual + 1]
+					precoFab = proxNv and tonumber(proxNv.preco)
+				end
+				if precoFab and precoFab > 0 and dinheiro >= precoFab then
+					if nvAtual == 0 and CanRun("fab_up", 2.0) then
+						if Pedir("FabricaComprar") then
+							SetAcao("Fabrica nivel 1 comprada!")
+							return
+						end
+					else
+						table.insert(candidatos, { kind = "fabrica", nome = "Fabrica Lv." .. (nvAtual + 1), custo = precoFab })
+					end
 				end
 			end
 		end
 
-		-- 9) Decorar (Comprar e Equipar itens nao-ouro / nao-raros)
-		if Cfg.AutoDecorar and type(St.decorar) == "table" and CanRun("decor", 2.5) then
+		if Cfg.AutoDecorar and type(St.decorar) == "table" then
 			local dec = St.decorar
 			local precos = type(dec.precos) == "table" and dec.precos or {}
 			local itens = type(dec.itens) == "table" and dec.itens or {}
 			local equip = type(dec.equip) == "table" and dec.equip or {}
+			local cd = Mods.ConfigDecorar
 
-			-- Primeiro equipa algum item possuido se o grupo estiver vazio
+			local function DecorMeta(id)
+				if not cd then return nil end
+				if type(cd.item) == "function" then
+					local ok, r = pcall(cd.item, id)
+					if ok and r then return r end
+				end
+				if type(cd.Itens) == "table" then
+					if cd.Itens[id] then return cd.Itens[id] end
+					for _, v in ipairs(cd.Itens) do
+						if v.id == id then return v end
+					end
+				end
+				return nil
+			end
+
 			for itemId, dono in pairs(itens) do
-				if dono and Mods.ConfigDecorar and type(Mods.ConfigDecorar.item) == "function" then
-					local it = Mods.ConfigDecorar.item(itemId)
-					if it and it.grupo and equip[it.grupo] == nil then
+				if dono then
+					local it = DecorMeta(itemId)
+					if it and it.grupo and equip[it.grupo] == nil and CanRun("decor_eq", 2.0) then
 						Pedir("DecorEquipar", itemId)
 						SetAcao("Decor equipado: " .. tostring(itemId))
 						return
@@ -1242,26 +1316,41 @@ do
 				end
 			end
 
-			-- Compra o item mais barato ainda nao possuido
 			local bestId, bestPrice = nil, math.huge
 			for itemId, p in pairs(precos) do
 				local preco = tonumber(p)
 				if preco and preco > 0 and not itens[itemId] and dinheiro >= preco and preco < bestPrice then
-					local pode = true
-					if Mods.ConfigDecorar and type(Mods.ConfigDecorar.item) == "function" then
-						local it = Mods.ConfigDecorar.item(itemId)
-						if it and (it.ouro == true or it.raro == true) then
-							pode = false
-						end
-					end
-					if pode then
+					local it = DecorMeta(itemId)
+					if not (it and (it.ouro == true or it.raro == true)) then
 						bestId, bestPrice = itemId, preco
 					end
 				end
 			end
 			if bestId then
-				Pedir("DecorComprar", { id = bestId, preco = bestPrice })
-				SetAcao("Decor comprado: " .. tostring(bestId))
+				table.insert(candidatos, { kind = "decor", id = bestId, nome = "Decor " .. tostring(bestId), custo = bestPrice })
+			end
+		end
+
+		if #candidatos > 0 then
+			table.sort(candidatos, function(a, b) return a.custo < b.custo end)
+			local melhor = candidatos[1]
+			local pouparParaFase = proxFase and proxFase.garagemOk and proxFase.fasOk and proxFase.chefaoOk
+				and (melhor.custo > proxFase.preco * 0.4) and (dinheiro >= proxFase.preco * 0.4)
+			if not pouparParaFase and CanRun("buy_best", 0.65) then
+				local ok
+				if melhor.kind == "setup" then
+					ok = Pedir("Upgrade", melhor.id)
+				elseif melhor.kind == "equipe" then
+					ok = Pedir("EstudioUpar", { id = melhor.id, qtd = melhor.qtd or 1 })
+				elseif melhor.kind == "fabrica" then
+					ok = Pedir("FabricaComprar")
+				elseif melhor.kind == "decor" then
+					ok = Pedir("DecorComprar", { id = melhor.id, preco = melhor.custo })
+				end
+				if ok then
+					SetAcao(string.format("Up: %s ($%s)", melhor.nome, FmtNum(melhor.custo)))
+					return
+				end
 			end
 		end
 	end
@@ -1273,17 +1362,27 @@ do
 		if not Cfg.AutoHype or not Remotes.SortePedir or not St then
 			return
 		end
-		if St.surto or St.etapa == "intro" then
+		if St.surto or St.etapa == "intro" or os.clock() < (Exec.HypeOffUntil or 0) then
 			return
 		end
-		local cs = Mods.ConfigSorte and Mods.ConfigSorte.Hype
+		local mod = Mods.ConfigSorte
+		if mod and type(mod.ativo) == "function" then
+			local okA, ativo = pcall(mod.ativo, "BotaoHype")
+			if okA and not ativo then
+				return
+			end
+		end
+		local cs = mod and mod.Hype
 		local espera = math.max(0.5, (cs and tonumber(cs.EnvioACada)) or 0.5)
 		local porSeg = (cs and tonumber(cs.MaxToquesPorSeg)) or 12
 		local maxEnvio = (cs and tonumber(cs.MaxPorEnvio)) or 40
 		local qtd = math.clamp(math.floor(porSeg * espera), 1, maxEnvio)
 
 		if CanRun("hype_tap", espera) then
-			InvokeSafe(Remotes.SortePedir, "Hype", qtd)
+			local ok, err = InvokeSafe(Remotes.SortePedir, "Hype", qtd)
+			if not ok and tostring(err) == "Pedido inválido" then
+				Exec.HypeOffUntil = os.clock() + 60
+			end
 		end
 	end
 
@@ -1291,22 +1390,21 @@ do
 		if not St then
 			return
 		end
-		-- Fechar portao automaticamente se pedido
-		if Cfg.AutoFecharGaragem and St.garagemaberta == true and CanRun("garagem_porta", 3.0) then
+		if Cfg.AutoFecharGaragem and type(St.garagemaberta) == "table" and St.garagemaberta.aberta == true
+			and CanRun("garagem_porta", 3.0) then
 			Pedir("GaragemMudar", { aberta = false })
 			SetAcao("Portao da garagem fechado")
 		end
 
-		-- Renovar protecoes contra copia
 		if Cfg.AutoDefesaCopiar and type(St.copiar) == "table" and Mods.ConfigCopiar
 			and type(Mods.ConfigCopiar.Protecoes) == "table" and CanRun("copiar_def", 3.0) then
 			local prot = type(St.copiar.protecoes) == "table" and St.copiar.protecoes or {}
+			local precosSrv = type(St.copiar.precos) == "table" and St.copiar.precos or {}
 			for _, p in ipairs(Mods.ConfigCopiar.Protecoes) do
 				local resta = tonumber(prot[p.id]) or 0
 				if resta < 25 then
-					local renda = tonumber(St.rendaPorSeg) or 0
-					local estCusto = renda * (tonumber(p.segundos) or 180)
-					if DinheiroAtual() >= estCusto then
+					local custo = tonumber(precosSrv[p.id]) or ((tonumber(St.rendaPorSeg) or 0) * (tonumber(p.segundos) or 180))
+					if DinheiroAtual() >= custo then
 						local ok = Pedir("CopiarComprar", { item = p.id })
 						if ok then
 							SetAcao("Protecao ativada: " .. tostring(p.nome or p.id))
@@ -1346,7 +1444,11 @@ do
 		end
 
 		local hrp = GetHRP()
-		local oficinaPos = typeof(loc.oficina) == "Vector3" and loc.oficina or Exec.OficinaPos
+		local ml = workspace:FindFirstChild("MochilaLocal")
+		local ofPart = ml and ml:FindFirstChild("OficinaMochila")
+		local oficinaPos = (typeof(loc.oficina) == "Vector3" and loc.oficina)
+			or (ofPart and ofPart:IsA("BasePart") and ofPart.Position)
+			or Exec.OficinaPos
 		if not oficinaPos and not Exec.OficinaTentado and cl and type(cl.oficinaNoMundo) == "function" then
 			Exec.OficinaTentado = true
 			local okO, pos = pcall(cl.oficinaNoMundo)
@@ -1374,6 +1476,8 @@ do
 		if type(cid) ~= "table" or cid.liberado ~= true then
 			return
 		end
+		local cidLocal = workspace:FindFirstChild("CidadeLocal")
+		local agora = ServerNow()
 
 		-- Entregar pedido pronto
 		if Cfg.AutoCidadePedidos and type(cid.aceito) == "table" and cid.aceito.pronto == true then
@@ -1391,19 +1495,20 @@ do
 					ComPosicaoTemporaria(dest, function()
 						Pedir("CidadeEntregar")
 						SetAcao("Pedido entregue (TP)!")
-					end)
+					end, 0.16)
 					return
 				end
 			end
 		end
 
-		-- Aceitar pedido disponivel se nao houver um ativo
+		-- Aceitar pedido disponivel
 		if Cfg.AutoCidadePedidos and cid.pedidosOn == true and not cid.aceito
 			and type(cid.pedidos) == "table" and #cid.pedidos > 0 then
 			local primeiro = cid.pedidos[1]
 			if type(primeiro) == "table" and primeiro.id then
 				local hrp = GetHRP()
-				local balcao = cid.balcao
+				local balPart = cidLocal and cidLocal:FindFirstChild("balcao")
+				local balcao = typeof(cid.balcao) == "Vector3" and cid.balcao or (balPart and balPart:IsA("BasePart") and balPart.Position)
 				local raio = (Mods.ConfigCidade and Mods.ConfigCidade.Pedidos and Mods.ConfigCidade.Pedidos.RaioBalcao) or 14
 				local perto = (typeof(balcao) ~= "Vector3") or (hrp and DistXZ(hrp.Position, balcao) <= raio)
 
@@ -1415,33 +1520,58 @@ do
 					ComPosicaoTemporaria(balcao, function()
 						Pedir("CidadeAceitar", { id = primeiro.id })
 						SetAcao("Pedido aceito no balcao!")
-					end)
+					end, 0.16)
 					return
 				end
 			end
 		end
 
-		-- Coletas de mundo na cidade: Baloes & Fila de Autografos
+		-- Coletas de mundo na cidade: Baloes (prioriza Dourado e checa maxIdeias / CidadeLocal.BalaoIdeia_X.Bola)
 		if PodeTeleportarNoMundo() and St.areas and St.areas.rua == true then
-			if type(cid.baloes) == "table" and #cid.baloes > 0 and CanRun("cid_baloes", 1.2) then
+			local maxIdeias = tonumber(cid.maxIdeias) or 5
+			local curIdeias = type(cid.ideias) == "table" and #cid.ideias or 0
+
+			if curIdeias < maxIdeias and type(cid.baloes) == "table" and CanRun("cid_baloes", 1.2) then
+				local melhorBalao, melhorPos = nil, nil
 				for _, b in ipairs(cid.baloes) do
-					if type(b) == "table" and b.i and typeof(b.p) == "Vector3" then
-						ComPosicaoTemporaria(b.p, function()
-							Pedir("CidadeBalao", { i = b.i })
-						end)
-						SetAcao("Balao coletado (#" .. tostring(b.i) .. ")")
-						break
+					if type(b) == "table" and b.i then
+						local model = cidLocal and cidLocal:FindFirstChild("BalaoIdeia_" .. tostring(b.i))
+						local bola = model and model:FindFirstChild("Bola")
+						local pos = (bola and bola:IsA("BasePart") and bola.Position) or (typeof(b.p) == "Vector3" and b.p)
+						local volta = tonumber(b.volta) or 0
+						if typeof(pos) == "Vector3" and ((cidLocal and model ~= nil) or (not cidLocal and volta <= agora)) then
+							if b.d == true then
+								melhorBalao, melhorPos = b, pos
+								break
+							elseif not melhorBalao then
+								melhorBalao, melhorPos = b, pos
+							end
+						end
 					end
 				end
-			elseif type(cid.fila) == "table" and cid.fila.pos and CanRun("cid_autog", 1.5) then
-				local pos = typeof(cid.fila.pos) == "Vector3" and cid.fila.pos or cid.balcao
+				if melhorBalao and melhorPos then
+					ComPosicaoTemporaria(melhorPos, function()
+						local ok = Pedir("CidadeBalao", { i = melhorBalao.i })
+						if ok then
+							SetAcao("Balao coletado (#" .. tostring(melhorBalao.i) .. ")")
+						end
+					end, 0.18)
+					return
+				end
+			end
+
+			if cid.filaOn == true and type(cid.fila) == "table" and CanRun("cid_autog", 1.6) then
+				local fPart = cidLocal and cidLocal:FindFirstChild("fila")
+				local pos = (typeof(cid.fila.pos) == "Vector3" and cid.fila.pos) or (fPart and fPart:IsA("BasePart") and fPart.Position)
 				if typeof(pos) == "Vector3" then
 					ComPosicaoTemporaria(pos, function()
 						Pedir("CidadeAutografoInicio")
-						task.wait(0.15)
-						Pedir("CidadeAutografar")
-						SetAcao("Fa autografado!")
-					end)
+						task.wait(0.18)
+						local ok = Pedir("CidadeAutografar")
+						if ok then
+							SetAcao("Fa autografado!")
+						end
+					end, 0.14)
 				end
 			end
 		end
@@ -1451,7 +1581,6 @@ do
 		if not Remotes.EventosPedir then
 			return
 		end
-		-- Sincroniza eventos inicialmente
 		if Ev.UltimoSync == 0 then
 			Ev.UltimoSync = os.clock()
 			local ok, res = InvokeSafe(Remotes.EventosPedir, "Sync")
@@ -1466,48 +1595,83 @@ do
 			return
 		end
 
-		-- Mantem estado desocupado para nao travar eventos pessoais
 		if CanRun("ev_ocup", 12) then
 			InvokeSafe(Remotes.EventosPedir, "Ocupado", false)
 		end
 
-		-- Evento pessoal: Apagao / ChuvaBugs
+		-- Evento Pessoal (Apagao / ChuvaBugs)
 		if type(Ev.Pessoal) == "table" and not Ev.Pessoal.terminou and Ev.Pessoal.id then
 			local evId = Ev.Pessoal.id
 			if Cfg.EventosPropina and not Ev.Pessoal.protegido and CanRun("ev_prop", 3.0) then
 				InvokeSafe(Remotes.EventosPedir, "Propina", { ev = evId })
 				SetAcao("Propina de evento paga")
 			elseif Ev.Pessoal.tipo == "apagao" and CanRun("ev_consert", 2.5) then
-				-- Tenta consertar apagao
-				local ok, res = InvokeSafe(Remotes.EventosPedir, "Consertar", { ev = evId })
-				if ok and res ~= false then
+				local ok, err = InvokeSafe(Remotes.EventosPedir, "Consertar", { ev = evId })
+				if ok then
 					SetAcao("Apagao consertado!")
+				elseif tostring(err) == "longe" and PodeTeleportarNoMundo() then
+					local mundo = workspace:FindFirstChild("Mundo")
+					local casa = mundo and mundo:FindFirstChild("Casas") and mundo.Casas:FindFirstChild("Casa_" .. tostring(LocalPlayer.UserId))
+					local dj = (casa and casa:FindFirstChild("Disjuntor", true)) or workspace:FindFirstChild("Disjuntor", true)
+					local pos = dj and ((dj:IsA("BasePart") and dj.Position) or (dj:IsA("Model") and dj:GetPivot().Position))
+					if pos then
+						ComPosicaoTemporaria(pos, function()
+							if InvokeSafe(Remotes.EventosPedir, "Consertar", { ev = evId }) then
+								SetAcao("Apagao consertado no Disjuntor!")
+							end
+						end, 0.16)
+					end
 				end
 			end
 		end
 
-		-- Evento servidor: Toques em chefes (bugzao / craude_gigante / dinos / copiao)
+		-- Evento Servidor: Toques em chefes
 		if type(Ev.Servidor) == "table" and not Ev.Servidor.terminou and Ev.Servidor.id then
 			local t = Ev.Servidor.tipo
-			if t == "bugzao" or t == "craude_gigante" or t == "dinos" or t == "copiao" then
-				if CanRun("ev_toque", 0.35) then
-					local maxEnvio = (Mods.ConfigEventos and Mods.ConfigEventos.Geral and tonumber(Mods.ConfigEventos.Geral.ToquesPorEnvio)) or 10
-					InvokeSafe(Remotes.EventosPedir, "Toque", { ev = Ev.Servidor.id, n = maxEnvio })
-				end
+			local deveTocar = (t == "bugzao" or t == "craude_gigante" or t == "copiao")
+				or (t == "dinos" and Ev.Servidor.gigante and not Ev.Servidor.acalmado)
+			if deveTocar and CanRun("ev_toque", 0.35) then
+				local maxEnvio = (Mods.ConfigEventos and Mods.ConfigEventos.Geral and tonumber(Mods.ConfigEventos.Geral.ToquesPorEnvio)) or 10
+				InvokeSafe(Remotes.EventosPedir, "Toque", { ev = Ev.Servidor.id, n = maxEnvio })
 			end
 		end
 
-		-- Ideia Perdida
-		if PodeTeleportarNoMundo() and type(Ev.Ideia) == "table" and Ev.Ideia.id and not Ev.Ideia.pego
-			and tonumber(Ev.Ideia.x) and tonumber(Ev.Ideia.z) and CanRun("ev_ideia", 2.0) then
-			local pos = Vector3.new(Ev.Ideia.x, 3, Ev.Ideia.z)
-			ComPosicaoTemporaria(pos, function()
-				local ok = InvokeSafe(Remotes.EventosPedir, "Pegar", { ev = Ev.Ideia.id, alvo = "ideia", n = 1 })
-				if ok then
-					Ev.Ideia.pego = true
-					SetAcao("Ideia Perdida coletada!")
+		-- Varredura nativa de drops em EventosLocal (permite a passo10() nativa pegar moedas/bugs/dinos/lampadas)
+		if PodeTeleportarNoMundo() then
+			if type(Ev.Ideia) == "table" and Ev.Ideia.id and not Ev.Ideia.pego
+				and tonumber(Ev.Ideia.x) and tonumber(Ev.Ideia.z) and CanRun("ev_ideia", 2.0) then
+				local pos = Vector3.new(Ev.Ideia.x, 3, Ev.Ideia.z)
+				ComPosicaoTemporaria(pos, function()
+					local ok = InvokeSafe(Remotes.EventosPedir, "Pegar", { ev = Ev.Ideia.id, alvo = "ideia", n = 1 })
+					if ok then
+						Ev.Ideia.pego = true
+						SetAcao("Ideia Perdida coletada!")
+					end
+				end, 0.16)
+			elseif (Ev.Servidor ~= nil or Ev.Pessoal ~= nil) and type(getgc) == "function" and CanRun("ev_drops", 0.9) then
+				local okG, gcList = pcall(getgc, true)
+				if okG and type(gcList) == "table" then
+					for _, item in ipairs(gcList) do
+						if type(item) == "table" and rawget(item, "ativo") == true
+							and rawget(item, "pego") ~= true and rawget(item, "pegando") ~= true
+							and rawget(item, "ev") ~= nil and rawget(item, "alvo") ~= nil
+							and rawget(item, "n") ~= nil and typeof(rawget(item, "pos")) == "Vector3" then
+							ComPosicaoTemporaria(item.pos, function()
+								local ok = InvokeSafe(Remotes.EventosPedir, "Pegar", {
+									ev = item.ev,
+									alvo = item.alvo,
+									n = item.n,
+								})
+								if ok then
+									item.pego = true
+									SetAcao("Drop coletado: " .. tostring(item.alvo))
+								end
+							end, 0.14)
+							return
+						end
+					end
 				end
-			end)
+			end
 		end
 	end
 
@@ -1528,7 +1692,6 @@ do
 		Text = Color3.fromRGB(240, 240, 244),
 		Muted = Color3.fromRGB(150, 150, 162),
 		Gold = Color3.fromRGB(218, 173, 82),
-		Green = Color3.fromRGB(80, 210, 130),
 		Off = Color3.fromRGB(52, 52, 60),
 	}
 
@@ -1537,7 +1700,7 @@ do
 	Screen.ResetOnSpawn = false
 	Screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	Screen.DisplayOrder = 999
-	Screen.Enabled = false -- Inicia oculto (RightShift ou Insert para abrir)
+	Screen.Enabled = false
 	Screen.Parent = PlayerGui
 
 	local Main = Instance.new("Frame")
@@ -1559,7 +1722,6 @@ do
 	MainStroke.Transparency = 0.25
 	MainStroke.Parent = Main
 
-	-- Topbar + Drag
 	local Header = Instance.new("Frame")
 	Header.Size = UDim2.new(1, 0, 0, 40)
 	Header.BackgroundColor3 = Pal.Card
@@ -1578,7 +1740,7 @@ do
 	Title.TextSize = 14
 	Title.TextColor3 = Pal.Gold
 	Title.TextXAlignment = Enum.TextXAlignment.Left
-	Title.Text = "El Gato Hack  ·  MINHA IA É BURRA"
+	Title.Text = "El Gato  ·  MINHA IA É BURRA"
 	Title.Parent = Header
 
 	local function MakeHdrBtn(txt, offsetRight, cb)
@@ -1618,7 +1780,6 @@ do
 		Screen.Enabled = false
 	end)
 
-	-- Dragging
 	do
 		local dragging, dragStart, startPos
 		ConnectSafe(Header.InputBegan, function(inp)
@@ -1641,7 +1802,6 @@ do
 		end)
 	end
 
-	-- Barra de Abas
 	local TabBar = Instance.new("Frame")
 	TabBar.Size = UDim2.new(1, -20, 0, 32)
 	TabBar.Position = UDim2.fromOffset(10, 8)
@@ -1654,11 +1814,9 @@ do
 	TabLayout.Parent = TabBar
 
 	local Tabs = {}
-	local ActiveTab = nil
 	local StatusLabels = {}
 
 	local function SelectTab(name)
-		ActiveTab = name
 		for tName, tObj in pairs(Tabs) do
 			local on = (tName == name)
 			tObj.Page.Visible = on
@@ -1866,7 +2024,7 @@ do
 		local l1 = Instance.new("TextLabel")
 		l1.BackgroundTransparency = 1
 		l1.Position = UDim2.fromOffset(10, 0)
-		l1.Size = UDim2.new(0.42, 0, 1, 0)
+		l1.Size = UDim2.new(0.4, 0, 1, 0)
 		l1.Font = Enum.Font.Gotham
 		l1.TextSize = 11
 		l1.TextColor3 = Pal.Muted
@@ -1876,8 +2034,8 @@ do
 
 		local l2 = Instance.new("TextLabel")
 		l2.BackgroundTransparency = 1
-		l2.Position = UDim2.new(0.42, 0, 0, 0)
-		l2.Size = UDim2.new(0.58, -10, 1, 0)
+		l2.Position = UDim2.new(0.4, 0, 0, 0)
+		l2.Size = UDim2.new(0.6, -10, 1, 0)
 		l2.Font = Enum.Font.GothamBold
 		l2.TextSize = 11
 		l2.TextColor3 = Pal.Text
@@ -1887,25 +2045,24 @@ do
 		StatusLabels[key] = l2
 	end
 
-	-- Construcao das 4 abas
 	local pAuto = NewTab("Auto", "Auto")
 	local pProg = NewTab("Prog", "Prog")
 	local pMundo = NewTab("Mundo", "Mundo")
 	local pStatus = NewTab("Status", "Status")
 	SelectTab("Auto")
 
-	-- Aba Auto
 	AddSection(pAuto, "Producao & Projetos")
-	AddToggle(pAuto, "AutoFarm", "Auto Criar Projetos", "Seleciona melhor combo desbloqueado + Moda + Cidade")
-	AddToggle(pAuto, "AutoLogica", "Auto Logica (Respostas Certas)", "Usa ConfigPoder.respostaCerta para 100% certas")
+	AddToggle(pAuto, "AutoFarm", "Auto Criar Projetos", "Melhor combo desbloqueado + Moda + Cidade")
+	AddToggle(pAuto, "AutoLogica", "Auto Logica (Respostas Certas)", "Usa ConfigPoder.encaixe para 100% certas")
+	AddToggle(pAuto, "AutoDesbloquearLogica", "Auto Desbloquear Combos / Royale", "Prioriza dica e combos novos ate liberar todos generos")
 	AddToggle(pAuto, "AutoModa", "Priorizar Moda x2", "Multiplica pontuacao do genero em tendencia")
-	AddToggle(pAuto, "AutoOrdens", "Auto Dar Ordens", "Envia ordens exatas (Logica e Classico)")
+	AddToggle(pAuto, "AutoOrdens", "Auto Dar Ordens", "Logica exata ou sequencia Classica (#ordens+1)")
 	AddToggle(pAuto, "AutoLancar", "Auto Lancar Jogo")
 
 	AddSection(pAuto, "Minigames, Humor & Sorte")
 	AddToggle(pAuto, "AutoMinigames", "Auto Besteiras Classicas", "Respeita timer minimo de Config.Besteiras")
 	AddCycle(pAuto, "DinoModo", "Dinossauro:", { "tirar", "deixar" })
-	AddToggle(pAuto, "AutoDesafios", "Auto Desafios (Nota Perfeita)", "Calcula janela perfeito de ConfigDesafios")
+	AddToggle(pAuto, "AutoDesafios", "Auto Desafios (Nota Perfeita)", "Calcula janela perfeito em ConfigDesafios")
 	AddToggle(pAuto, "AutoPropina", "Auto Resolver Besteira (Poder)")
 	AddCycle(pAuto, "PropinaModo", "Modo Poder:", { "Arriscar", "Smart", "Pagar" })
 	AddToggle(pAuto, "AutoSurto", "Auto Surto")
@@ -1917,13 +2074,12 @@ do
 	AddSection(pAuto, "Sessao & Popups")
 	AddToggle(pAuto, "AutoIntro", "Auto Jogar / Pular Intro")
 	AddToggle(pAuto, "AutoOfflineAnuncio", "Auto Dobrar Ganho Offline")
-	AddToggle(pAuto, "AutoFecharPopups", "Auto Fechar Cartoes Resultado/Offline")
+	AddToggle(pAuto, "AutoFecharPopups", "Auto Fechar Modais (Resultado/Offline)")
 
-	-- Aba Prog
 	AddSection(pProg, "Economia Inteligente & Estudio")
 	AddToggle(pProg, "AutoGaragem", "Auto Alugar Garagem ($500)", "Reserva saldo ate liberar o estudio")
 	AddToggle(pProg, "AutoUpd", "Auto Atualizar Jogos (UpdPedir)", "Calcula payback ROI exato de ConfigUpd")
-	AddToggle(pProg, "AutoUpgrades", "Auto Upgrades Setup", "PC, Cadeira, Cafe, Monitor, Poster")
+	AddToggle(pProg, "AutoUpgrades", "Auto Upgrades Setup", "Usa St.custos para PC, Cadeira, Cafe, Monitor, Poster")
 	AddToggle(pProg, "AutoEquipe", "Auto Contratar/Upar Equipe", "Craude, Prog, Arte, Teste, Mkt, Gerente")
 	AddToggle(pProg, "AutoFaseEstudio", "Auto Avancar Fase Estudio", "Respeita Fas, Garagem e Chefao")
 	AddToggle(pProg, "AutoDedo", "Auto Dedo Turbo (SortePedir)")
@@ -1934,36 +2090,37 @@ do
 	AddToggle(pProg, "AutoEnergetico", "Auto Comprar Energetico ($)")
 	AddToggle(pProg, "AutoDiario", "Auto Premio Diario")
 	AddToggle(pProg, "AutoFabricaAbrir", "Auto Abrir Caixas Fabrica")
-	AddToggle(pProg, "AutoFabricaUpar", "Auto Melhorar Fabrica")
+	AddToggle(pProg, "AutoFabricaUpar", "Auto Comprar/Melhorar Fabrica")
 	AddToggle(pProg, "AutoDecorar", "Auto Comprar & Equipar Decor")
 
-	-- Aba Mundo
 	AddSection(pMundo, "Cidade & Pedidos")
 	AddToggle(pMundo, "AutoCidadePedidos", "Auto Pedidos Cidade", "Aceita, prioriza combo e entrega pedidos")
 	AddToggle(pMundo, "AutoUsarIdeia", "Auto Usar Ideia no Projeto", "Aplica lampada de raridade no PC")
-	AddToggle(pMundo, "AutoColetarMundo", "Auto TP Mundo (Baloes/Fila/Eventos)", "Move ate o alvo e retorna ao ponto original")
+	AddToggle(pMundo, "AutoColetarMundo", "Auto TP Mundo (Baloes/Fila/Eventos)", "Coleta baloes (ate Y=116), autografos e drops")
 
 	AddSection(pMundo, "Eventos & Seguranca")
-	AddToggle(pMundo, "AutoEventos", "Auto Eventos", "Bate em Bugzao/Dinos/Craude, conserta Apagao")
+	AddToggle(pMundo, "AutoEventos", "Auto Eventos", "Bate em chefes, conserta Disjuntor, coleta drops")
 	AddToggle(pMundo, "EventosPropina", "Auto Propina em Eventos Pessoais")
 	AddToggle(pMundo, "AutoJetpack", "Auto Upgrades Jetpack", "Combustivel, Velocidade e Recarga")
 	AddToggle(pMundo, "AutoDefesaCopiar", "Auto Renovar Seguranca Garagem", "Tranca, Alarme, IA Seguranca e Seguro")
 	AddToggle(pMundo, "AutoFecharGaragem", "Manter Portao Fechado")
 
-	-- Aba Status
 	AddSection(pStatus, "Telemetria ao Vivo")
 	AddStat(pStatus, "saldo", "Saldo / Renda")
 	AddStat(pStatus, "fas", "Fãs / Estudio")
 	AddStat(pStatus, "bateria", "Bateria / Tokens")
-	AddStat(pStatus, "moda", "Moda x2 Atual")
+	AddStat(pStatus, "moda", "Moda x2 / Dica")
 	AddStat(pStatus, "fase", "Fase / Projeto")
 	AddStat(pStatus, "cidade", "Cidade / Pedido")
 	AddStat(pStatus, "evento", "Eventos Ativos")
+	AddStat(pStatus, "prog", "Dedo / Fabrica")
 	AddStat(pStatus, "acao", "Ultima Acao")
 
 	AddSection(pStatus, "Acoes Rapidas")
-	AddButton(pStatus, "Forcar Sync Remotes (BarraMeta / Sorte / Eventos)", function()
+	AddButton(pStatus, "Forcar Sync Remotes (Estado / Sorte / Eventos)", function()
 		task.spawn(function()
+			St = nil
+			BootstrapEstado()
 			Pedir("BarraMetaPronta")
 			local okS, s = InvokeSafe(Remotes.SortePedir, "Estado")
 			if okS and type(s) == "table" then Sorte.Estado = s end
@@ -1973,7 +2130,7 @@ do
 				Ev.Pessoal = e.pessoal
 				Ev.Ideia = e.ideia
 			end
-			SetAcao("Remotes sincronizados!")
+			SetAcao("Remotes e Estado sincronizados!")
 		end)
 	end)
 
@@ -1984,7 +2141,6 @@ do
 		SetAcao(novo and "AutoFarm ativado" or "AutoFarm pausado")
 	end)
 
-	-- Atalho RightShift / Insert para alternar visibilidade
 	ConnectSafe(UserInputService.InputBegan, function(inp, gpe)
 		if gpe then
 			return
@@ -1998,9 +2154,9 @@ do
 	-- Loops Principais & Bootstrap Inicial
 	-- =========================================================================
 	task.spawn(function()
-		-- Registra prontidao de BarraMeta e sincroniza Sorte/Eventos uma vez
-		task.wait(0.8)
+		task.wait(0.3)
 		if not Exec.Rodando then return end
+		BootstrapEstado()
 		Pedir("BarraMetaPronta", nil, "bm_init", 2)
 		local okS, s = InvokeSafe(Remotes.SortePedir, "Estado")
 		if okS and type(s) == "table" then
@@ -2013,7 +2169,6 @@ do
 			Ev.Ideia = e.ideia
 			Ev.UltimoSync = os.clock()
 		end
-		-- Se usuario ja estiver na tela titulo ou injetou depois sem Estado recebido
 		FecharPopupsBloqueantes()
 		if not St and Cfg.AutoIntro then
 			local okP, res = Pedir("Pronto", nil, "pronto_init", 2)
@@ -2023,9 +2178,11 @@ do
 		end
 	end)
 
-	-- Loop 1: Producao + Minigames + Hype (alta responsividade: 0.2s)
 	task.spawn(function()
 		while Exec.Rodando do
+			if not St then
+				pcall(BootstrapEstado)
+			end
 			pcall(FecharPopupsBloqueantes)
 			pcall(PassoProducao)
 			pcall(PassoHype)
@@ -2033,7 +2190,6 @@ do
 		end
 	end)
 
-	-- Loop 2: Progressao ROI + Cidade + Eventos + Mundo (cadencia suave: 0.65s)
 	task.spawn(function()
 		while Exec.Rodando do
 			pcall(PassoProgressao)
@@ -2045,7 +2201,6 @@ do
 		end
 	end)
 
-	-- Loop 3: Atualizacao da telemetria visual (somente quando UI estiver visivel)
 	task.spawn(function()
 		while Exec.Rodando do
 			if Screen.Enabled and pStatus.Visible then
@@ -2057,7 +2212,8 @@ do
 					local tkSaldo = (type(St.tokens) == "table" and tonumber(St.tokens.saldo)) or 0
 					StatusLabels.bateria.Text = c and string.format("%d/%d  ·  %d 🪙", c, m, tkSaldo) or "Ilimitada"
 					local mG = ModaGeneroAtual()
-					StatusLabels.moda.Text = mG and (tostring(mG) .. " (x2)") or "Inativa"
+					local dica = (St.propina and St.propina.logica and St.propina.logica.dica) or "-"
+					StatusLabels.moda.Text = string.format("%s · Dica: %s", mG and (mG .. " x2") or "Off", tostring(dica))
 					local pStr = St.projeto and (tostring(St.projeto.genero) .. "+" .. tostring(St.projeto.tema)) or "-"
 					StatusLabels.fase.Text = string.format("%s · %s", tostring(St.fase or "?"), pStr)
 					local cid = St.cidade
@@ -2071,6 +2227,9 @@ do
 					local sEv = Ev.Servidor and not Ev.Servidor.terminou and Ev.Servidor.tipo or "-"
 					local pEv = Ev.Pessoal and not Ev.Pessoal.terminou and Ev.Pessoal.tipo or "-"
 					StatusLabels.evento.Text = string.format("Srv:%s | Pes:%s", tostring(sEv), tostring(pEv))
+					local dLv = Sorte.Estado and tonumber(Sorte.Estado.dedo) or "?"
+					local fLv = type(St.fabrica) == "table" and tonumber(St.fabrica.nivel) or 0
+					StatusLabels.prog.Text = string.format("Dedo Lv.%s · Fabrica Lv.%s", tostring(dLv), tostring(fLv))
 				else
 					StatusLabels.saldo.Text = "Aguardando Estado..."
 				end
@@ -2080,7 +2239,6 @@ do
 		end
 	end)
 
-	-- Registra cleanup global seguro
 	_G.__MizuUtilityCleanup = function()
 		Exec.Rodando = false
 		for _, conn in ipairs(Exec.Conns) do
@@ -2096,8 +2254,8 @@ do
 
 	pcall(function()
 		StarterGui:SetCore("SendNotification", {
-			Title = "El Gato Hack",
-			Text = "Carregado com sucesso! RightShift ou Insert para abrir.",
+			Title = "El Gato",
+			Text = "Carregado e sincronizado! RightShift ou Insert para abrir.",
 			Duration = 4,
 		})
 	end)
